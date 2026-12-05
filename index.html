@@ -441,7 +441,7 @@
                 <h2>3. Analytics, only if you accept</h2>
                 <p>If you choose Accept, we load PostHog, an analytics service from PostHog, Inc., to understand how the Game is used. It may collect:</p>
                 <ul>
-                    <li>Events: pages viewed, when the revive offer appears, when the ad button is tapped, and when the offer is skipped (with your score at that moment).</li>
+                    <li>Events: a visit to the Game (with whether this device has visited before) and each tap on the ad button.</li>
                     <li>Technical data: browser, operating system, device type, screen size, language, the site you came from, and the time of your visit.</li>
                     <li>Approximate location (such as country or city), worked out from your IP address.</li>
                     <li>A random anonymous ID in a cookie or local storage, so repeat visits can be counted without knowing who you are.</li>
@@ -940,7 +940,37 @@
         }
 
         // ===================== WORLDS, NEW MONSTERS & STORMS =====================
-        const heartChance = () => Math.max(0.07, 0.5 * Math.pow(0.5, score / 22000)); // hearts stay on all game: 50% at the start, halving every 22,000 points, never below 7% (never 0%)
+        // ---- Hidden adaptive difficulty -----------------------------------------------------------------
+        // Learns from real play (hearts/shields lost, enemies dodged, close calls, sideways movement, run length and early failures)
+        // and nudges enemy speed, spawn rate, weave/drift and wave timing. dda.mul stays within 0.8-1.35 and moves slowly, so the normal
+        // ramp-up, hearts and rewards are untouched. Nothing is shown, saved or sent: it lives in memory and resets on reload.
+        const dda = { mul: 1, flow: 0, hit: 0, avoid: 0, close: 0, move: 0, clean: 900, x: 0, nm: 0, wave: 3600, prior: 0, avgSec: 0 };
+        const ddaClamp = (v, a, b) => Math.max(a, Math.min(b, v));
+        const ddaF = a => 1 + (dda.mul - 1) * a; // applies a fraction `a` of the current adjustment to one mechanic
+        const ddaMul = f => 1 + (f > 0 ? f * 0.35 : f * 0.2); // excelling: up to +35%, struggling: down to -20%
+        function ddaReset() { dda.flow = ddaClamp(dda.prior * 0.5, -0.4, 0.4); dda.mul = ddaMul(dda.flow); dda.hit = dda.avoid = dda.close = dda.move = dda.nm = 0; dda.clean = 900; dda.x = player ? player.x : 0; dda.wave = 3600; }
+        function ddaHit(w) { dda.hit += w; dda.clean = 0; } // a heart (1) or a shield (0.6) just took a hit
+        function ddaTick() { // every frame: cheap decays (about 90 s memory); once a second: re-assess
+            dda.hit *= 0.99982; dda.avoid *= 0.99982; dda.close *= 0.99982; dda.clean++;
+            dda.close += nearMisses - dda.nm; dda.nm = nearMisses;
+            dda.move += (Math.abs(player.x - dda.x) / width * 60 - dda.move) / 600; dda.x = player.x; // sideways travel in screen widths per second, about 10 s average
+            if (frameCount % 60) return;
+            const conf = ddaClamp((frameCount - 900) / 2700, 0, 1); // no judgement for 15 s, full weight from 60 s (matches the game's own warm-up)
+            const sHit = ddaClamp((2.5 - dda.hit) / 2.5, -1, 1), sClean = ddaClamp((dda.clean / 60 - 12) / 48, -0.25, 1); // about 2 hits a minute counts as average
+            const sDodge = ddaClamp((dda.avoid / (dda.avoid + dda.hit * 6 + 2) - 0.75) / 0.25, -1, 1), sClose = dda.hit < 2.5 ? Math.min(1, dda.close / 6) : 0;
+            let raw = 0.35 * sHit + 0.1 * sClean + 0.3 * sDodge + 0.1 * sClose;
+            if (dda.hit < 0.5 && dda.move < 0.12) raw += 0.12; // coasting: barely moving and untouched
+            else if (dda.hit > 1.8 && dda.move > 0.9) raw -= 0.12; // flailing: frantic movement and still getting hit
+            dda.flow += (ddaClamp(raw, -1, 1) * conf - dda.flow) * 0.06; // smoothed, so one mistake or one lucky streak can't swing it
+            const cap = 1.2 + Math.min(0.15, monsterLevel() * 0.03); // early levels are capped lower, so beginners are never overwhelmed
+            dda.mul = ddaClamp(dda.mul + ddaClamp(Math.min(ddaMul(dda.flow), cap) - dda.mul, -0.01, 0.006), 0.8, 1.35); // eases down faster than up
+        }
+        function ddaEndRun() { // learn from the finished run: early failures lower the next start, long runs raise it
+            const sec = frameCount / 60, rel = dda.avgSec ? ddaClamp((sec - dda.avgSec) / Math.max(30, dda.avgSec), -1, 1) : 0;
+            dda.avgSec = dda.avgSec ? dda.avgSec * 0.6 + sec * 0.4 : sec;
+            dda.prior = ddaClamp(dda.prior * 0.5 + 0.5 * (dda.flow + 0.3 * rel - (sec < 20 ? 0.35 : 0)), -0.6, 0.6);
+        }
+        const heartChance = () => Math.max(0.07, 0.5 * Math.pow(0.5, score / 22000)) * (1 + Math.max(0, 1 - dda.mul)); // a few more hearts while struggling, never fewer // hearts stay on all game: 50% at the start, halving every 22,000 points, never below 7% (never 0%)
         let lastHeartAt = -9999;
         const phoneEase = () => width < 700 ? 1 : width < 1000 ? .5 : 0; // phones and small tablets get a calmer game: fewer, slower monsters, longer warm-up
         function heartDrop(x, y) { // a smashed or blasted monster can drop a heart too (not at full lives, short cooldown)
@@ -1162,8 +1192,8 @@
                 const cl = calm(); // gentle start: smaller, slower blocks that speed up over the first minute
                 this.size = Math.random() * (30 - 10 * cl) + 20;
                 this.x = Math.random() * (width - this.size) + this.size / 2; this.y = -this.size;
-                this.speedY = (Math.random() * 2.4 + 3.2) * difficulty * (1 - 0.4 * cl) * (1 - .12 * phoneEase());
-                this.speedX = (Math.random() - 0.5) * 4 * (difficulty > 1.2 ? difficulty - 1 : 0);
+                this.speedY = (Math.random() * 2.4 + 3.2) * difficulty * (1 - 0.4 * cl) * (1 - .12 * phoneEase()) * ddaF(.45);
+                this.speedX = (Math.random() - 0.5) * 4 * (difficulty > 1.2 ? difficulty - 1 : 0) * ddaF(.8);
                 this.color = "#ff0055"; this.t = Math.random() * 6;
                 const roster = ROSTERS[monsterLevel() % ROSTERS.length];
                 this.kind = roster[Math.floor(Math.random() * roster.length)];
@@ -1274,7 +1304,7 @@
             score = 0; difficulty = 1; frameCount = 0; lastLevel = 0; if (!startPicked) pickStart(); startPicked = false; resize(); player = new Player(); enemies = []; coinsArr = []; gemsArr = []; particles = [];
             for (let i = 0; i < 10; i++) particles.push(new Particle(null, Math.random() * height));
             score = 0; sessionCoins = 0; sessionGems = 0; frameCount = 0; difficulty = 1; hasRevived = false; adBusy = false; shieldActive = false; shieldT = 0; wx.type = null; wx.on = false; wx.a = 0; wx.t = 60 * (12 + Math.random() * 28); wx.flash = 0; wx.last = null;
-            player.dashT = 0; player.dir = 1; orbs = []; pops = []; phaseT = 0; bonusT = 0; portal = null; novaT = 0; combo = 0; comboT = 0; nearMisses = 0; player.invincible = true; player.invincibleTimer = 240; rush = 0; rushT = 0; lives = 3; if (streakLoss > 0) { shieldActive = true; shieldT = SHIELD_FRAMES; } spawnCd = 40; lastCoinSnd = 0; nextMile = 250; bestFlag = 0;
+            player.dashT = 0; player.dir = 1; orbs = []; pops = []; phaseT = 0; bonusT = 0; portal = null; novaT = 0; combo = 0; comboT = 0; nearMisses = 0; player.invincible = true; player.invincibleTimer = 240; rush = 0; rushT = 0; lives = 3; if (streakLoss > 0) { shieldActive = true; shieldT = SHIELD_FRAMES; } spawnCd = 40; lastCoinSnd = 0; nextMile = 250; bestFlag = 0; ddaReset();
             pw = { magnet: 0, slow: 0, dash: 0 }; lastTs = performance.now(); acc = 0; cancelAnimationFrame(animationId);
             updateBackgroundStyle(); updateHUD(); { const bl = document.getElementById('bgLayer'); bl.style.transition = "none"; bl.style.filter = "none"; void bl.offsetWidth; bl.style.transition = ""; drawLandscape(); }
         }
@@ -1289,6 +1319,7 @@
 
         function triggerDeath() {
             if (gameState !== "PLAYING") return;
+            ddaHit(shieldActive ? 0.6 : 1);
             if (shieldActive) {
                 shieldActive = false; player.invincible = true; player.invincibleTimer = 90;
                 createExplosion(player.x, player.y, "#00f5d4"); playTone(700, "triangle", 0.3, 0.15, 120); buzz(40); return;
@@ -1303,14 +1334,15 @@
 
             setTimeout(() => {
                 document.body.classList.remove('shake-screen');
-                if (!hasRevived) { switchScreen("revive"); track("revive_offer_shown", { score: Math.floor(score) }); }
+                if (!hasRevived) switchScreen("revive");
                 else endGame();
                 gameState = "GAMEOVER_WAIT";
             }, 1200); // 1.2s slow-mo freeze before Game Over
         }
 
         function watchAd() {
-            if (adBusy) return; adBusy = true; track("ad_button_clicked", { placement: "revive_screen", score: Math.floor(score) });
+            track("ad_button_click"); // every tap counts, repeats included
+            if (adBusy) return; adBusy = true;
             document.querySelector(".btn-ad").innerText = "Playing Ad...";
             setTimeout(() => {
                 hasRevived = true; player.invincible = true; player.invincibleTimer = 180;
@@ -1321,13 +1353,13 @@
             }, 1500);
         }
 
-        function skipRevive() { track("revive_skipped", { score: Math.floor(score) }); endGame(); }
+        function skipRevive() { endGame(); }
 
         function endGame(quit = false) {
             gameState = "GAMEOVER";
             totalCoins += sessionCoins; totalGems += sessionGems;
             if (!quit) { updateMissionProgress("games", 1); updateMissionProgress("coins", sessionCoins); updateMissionProgress("score", Math.floor(score)); updateMissionProgress("gems", sessionGems); updateMissionProgress("time", Math.floor(frameCount / 60)); updateMissionProgress("near", nearMisses); }
-            const newBest = score > highScore && score > 0; streakLoss = frameCount < 1200 ? streakLoss + 1 : 0;
+            const newBest = score > highScore && score > 0; streakLoss = frameCount < 1200 ? streakLoss + 1 : 0; if (!quit) ddaEndRun();
             const runXP = Math.floor(score / 25); totalXP += runXP;
             if (score > highScore) { highScore = Math.floor(score); safeSetItem("neonHighScore", highScore); }
             document.getElementById("startBest").innerText = `Best: ${highScore}`;
@@ -1881,10 +1913,10 @@
             }
 
             if (!isDying) {
-                if (frameCount % 60 === 0) { difficulty = Math.min(2.2 - .5 * phoneEase(), difficulty + 0.008); updateHUD(); }
-                if (bonusT <= 0 && --spawnCd <= 0) { if (enemies.length < 14 - Math.round(9 * phoneEase())) enemies.push(new Enemy()); spawnCd = Math.round(Math.max(18, 48 - Math.floor(difficulty * 10)) * (1 + 0.8 * calm()) * (1 + .75 * phoneEase())); } // sparse at the start, denser as the first minute goes by
+                ddaTick(); if (frameCount % 60 === 0) { difficulty = Math.min(2.2 - .5 * phoneEase(), difficulty + 0.008); updateHUD(); }
+                if (bonusT <= 0 && --spawnCd <= 0) { if (enemies.length < 14 - Math.round(9 * phoneEase()) + Math.round((dda.mul - 1) * 6)) enemies.push(new Enemy()); spawnCd = Math.round(Math.max(18, 48 - Math.floor(difficulty * 10)) * (1 + 0.8 * calm()) * (1 + .75 * phoneEase()) / ddaF(1)); } // sparse at the start, denser as the first minute goes by
                 if (rushT > 0 && frameCount % 14 === 0) enemies.push(new Enemy());
-                if (frameCount >= 3600 && frameCount % 1800 === 0) gapWave();
+                if (frameCount >= dda.wave) { gapWave(); dda.wave = frameCount + Math.round(1800 / ddaF(1)); }
                 if (frameCount % 100 === 0 && Math.random() > 0.2) coinsArr.push(new Collectible("coin"));
                 if (frameCount % 260 === 130 && Math.random() > 0.25) coinTrail();
                 if (frameCount % 720 === 0 && Math.random() > 0.4) gemsArr.push(new Collectible("gem")); 
@@ -1896,10 +1928,10 @@
             for (let i = enemies.length - 1; i >= 0; i--) {
                 const en = enemies[i];
                 if (!isDying) {
-                    if (en.kind === 2) en.x += Math.sin(frameCount * 0.08 + en.t) * 3;
-                    else if (en.kind === 3) en.x += Math.sin(frameCount * 0.04 + en.t) * 2.2;
+                    if (en.kind === 2) en.x += Math.sin(frameCount * 0.08 + en.t) * 3 * ddaF(.6);
+                    else if (en.kind === 3) en.x += Math.sin(frameCount * 0.04 + en.t) * 2.2 * ddaF(.6);
                     else if (en.kind === 5) en.x += (player.x - en.x) * 0.012;
-                    else if (en.kind === 6) { en.x += Math.sin(frameCount * 0.05 + en.t) * 4.8; en.x = Math.max(en.size / 2, Math.min(width - en.size / 2, en.x)); en.y += Math.max(0, Math.sin(frameCount * 0.1 + en.t)) * 2.2; }
+                    else if (en.kind === 6) { en.x += Math.sin(frameCount * 0.05 + en.t) * 4.8 * ddaF(.6); en.x = Math.max(en.size / 2, Math.min(width - en.size / 2, en.x)); en.y += Math.max(0, Math.sin(frameCount * 0.1 + en.t)) * 2.2; }
                     else if (en.kind === 7) {
                         en.x += Math.sin(frameCount * 0.03 + en.t) * 0.8;
                         if (en.y > height * 0.4) { for (const d of [-1, 1]) { const m = new Enemy(); m.kind = 8; m.size = 20; m.color = "#5b7cff"; m.x = en.x + d * 14; m.y = en.y; m.speedY = en.speedY * 1.3; m.speedX = d * 2.8; enemies.push(m); } createExplosion(en.x, en.y, en.color); enemies.splice(i, 1); continue; }
@@ -1917,7 +1949,7 @@
                     if (rushT > 0) { smashEnemy(enemies[i]); heartDrop(enemies[i].x, enemies[i].y); enemies.splice(i, 1); continue; }
                     triggerDeath();
                 }
-                if (enemies[i].y > height + enemies[i].size) enemies.splice(i, 1);
+                if (enemies[i].y > height + enemies[i].size) { if (enemies[i].y < height + 300) dda.avoid++; enemies.splice(i, 1); } // slipped past (monsters cleared by a hit are parked far lower)
             }
 
             for (let i = coinsArr.length - 1; i >= 0; i--) {
@@ -2320,13 +2352,30 @@
         const PH_HOST = "https://us.i.posthog.com"; // PostHog EU Cloud project? Use "https://eu.i.posthog.com"
         const getConsent = () => { const v = safeGetItem("neonConsent"); return v === "granted" || v === "denied" ? v : null; };
 
+        let phVisitSent = false; // website_visit is sent once per page load, and only after the visitor accepts analytics
+        function sendVisit(ph) {
+            if (phVisitSent || !phStarted) return;
+            phVisitSent = true;
+            let returning = false;
+            // "ph_seen" holds PostHog's anonymous ID from the last visit. The ph_ prefix means Settings > Analytics off clears it with the other PostHog IDs.
+            try { const id = ph.get_distinct_id(); returning = safeGetItem("ph_seen") === id; safeSetItem("ph_seen", id); } catch (e) {}
+            try { ph.capture("website_visit", { visitor_type: returning ? "returning" : "new" }); } catch (e) {}
+        }
         function startAnalytics() {
             if (!window.posthog) return;
             phStarted = true;
             if (phInited) { try { posthog.opt_in_capturing({ captureEventName: false }); } catch (e) {} return; }
             phInited = true;
-            try { posthog.init(PH_TOKEN, { api_host: PH_HOST, defaults: "2026-08-30", autocapture: false, disable_session_recording: true, person_profiles: "always" }); }
-            catch (e) { phInited = false; phStarted = false; }
+            try {
+                posthog.init(PH_TOKEN, {
+                    api_host: PH_HOST, defaults: "2026-08-30", person_profiles: "always",
+                    // Only the two events we send on purpose: no automatic pageviews, clicks, replays, heatmaps, surveys, performance or error capture.
+                    autocapture: false, capture_pageview: false, capture_pageleave: false, capture_dead_clicks: false, capture_heatmaps: false, rageclick: false,
+                    capture_performance: false, capture_exceptions: false, disable_session_recording: true, disable_surveys: true,
+                    // Clears an opt-out left by an earlier "Off" (it survives a reload), then sends the visit.
+                    loaded: (ph) => { try { ph.opt_in_capturing({ captureEventName: false }); } catch (e) {} sendVisit(ph); }
+                });
+            } catch (e) { phInited = false; phStarted = false; }
         }
         function stopAnalytics() {
             const was = phStarted; phStarted = false;
