@@ -550,7 +550,7 @@
                 <h2>3. Analytics, only if you accept</h2>
                 <p>If you choose Accept, we load PostHog, an analytics service from PostHog, Inc., to understand how the Game is used. It may collect:</p>
                 <ul>
-                    <li>Events: a visit to the Game (with whether this device has visited before) and each tap on an ad button. Events carry the random User ID shown at the bottom of Settings, plus your XP, best score and best world, so we can see how far players get.</li>
+                    <li>Events: a visit to the Game (with whether this device has visited before), leaving the Game (with how long you stayed) and each tap on an ad button. Events carry the random User ID shown at the bottom of Settings, plus your XP, best score and best world, so we can see how far players get.</li>
                     <li>Technical data: browser, operating system, device type, screen size, language, the site you came from, and the time of your visit.</li>
                     <li>Approximate location (such as country or city), worked out from your IP address.</li>
                     <li>A random anonymous ID in a cookie or local storage, so repeat visits can be counted without knowing who you are.</li>
@@ -2886,8 +2886,11 @@
             try { returning = safeGetItem("ph_seen") === p.user_id; safeSetItem("ph_seen", p.user_id); } catch (e) {}
             phSnap = JSON.stringify(p);
             try {
+                const visitor_type = returning ? "returning" : "new";
                 ph.register({ xp: p.xp, high_score: p.high_score, best_world: p.best_world });
-                ph.capture("website_visit", { visitor_type: returning ? "returning" : "new", $set: p, $set_once: { profile_created_at: userCreated } });
+                // $pageview is the event PostHog's Web analytics (visitors, views, sessions) is built on, so it carries the person's properties. website_visit is our own marker.
+                ph.capture("$pageview", { visitor_type, $set: p, $set_once: { profile_created_at: userCreated } });
+                ph.capture("website_visit", { visitor_type });
             } catch (e) {}
         }
         function startAnalytics() {
@@ -2899,8 +2902,8 @@
                 posthog.init(PH_TOKEN, {
                     api_host: PH_HOST, defaults: "2026-08-30", person_profiles: "always",
                     bootstrap: { distinctID: ensureProfile(), isIdentifiedID: true }, // a new browser starts out as the profile ID, so there is no anonymous ID to merge later
-                    // Only the events we send on purpose: no automatic pageviews, clicks, replays, heatmaps, surveys, performance or error capture.
-                    autocapture: false, capture_pageview: false, capture_pageleave: false, capture_dead_clicks: false, capture_heatmaps: false, rageclick: false,
+                    // Only the events we send on purpose: $pageview (sent by sendVisit, so it carries the profile), $pageleave and the ad taps. No autocapture, replays, heatmaps, surveys, performance or error capture.
+                    autocapture: false, capture_pageview: false, capture_pageleave: true, capture_dead_clicks: false, capture_heatmaps: false, rageclick: false,
                     capture_performance: false, capture_exceptions: false, disable_session_recording: true, disable_surveys: true,
                     // Clears an opt-out left by an earlier "Off" (it survives a reload), makes sure the person is the profile ID, then sends the visit.
                     loaded: (ph) => { try { ph.opt_in_capturing({ captureEventName: false }); } catch (e) {} try { identifyUser(ph); } catch (e) {} sendVisit(ph); }
