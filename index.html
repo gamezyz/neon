@@ -2725,7 +2725,7 @@
             ["Dodge", "Red monsters cost a heart. Move out of their way so they slip past you!", 4],
             ["Power-ups", "Grab the glowing orb. Orbs give shields, magnets, slow-mo, bombs and more.", 1]
         ];
-        let tutDone = safeGetItem("neonTutDone") === "1", tutFirst = false; // tutFirst: this tutorial was opened by the first press of Start
+        let tutDone = safeGetItem("neonTutDone") === "1" || highScore > 0, tutFirst = false; // tutFirst: this tutorial was opened by the first press of Start
         const P = { on: false, s: 0, n: 0, L: 0, R: 0, x: 0, tx: 0, y: 0, w: 0, h: 0, f: 0, sp: 0, ok: 0, hurt: 0, it: [], fin: false, last: 0, raf: 0, keys: {} };
         const pById = id => document.getElementById(id);
         const pProg = v => { pById("pFill").style.width = Math.round(Math.min(1, v) * 100) + "%"; };
@@ -2788,7 +2788,7 @@
             setTimeout(() => { if (!P.welcome) w.classList.add("hidden"); w.classList.remove("out"); }, 450);
         }
         function openTutorial(from) {
-            tutFirst = from === "first"; pById("pEndBtn").textContent = tutFirst ? "Start Game" : "Done";
+            tutFirst = from === "first"; tutDone = true; safeSetItem("neonTutDone", "1"); pById("pEndBtn").textContent = tutFirst ? "Start Game" : "Done";
             Object.assign(P, { on: true, fin: false, hurt: 0, ok: 0, keys: {}, last: performance.now(), welcome: true, wAt: performance.now() });
             pById("practice").classList.add("welcome"); pById("pWelcome").classList.remove("hidden", "out"); clearTimeout(P.wt); P.wt = setTimeout(pWelcomeEnd, 3200); // "Welcome to the tutorial" first, then step 1
             playTone(659, "sine", 0.3, 0.12, 988);
@@ -2797,7 +2797,7 @@
         }
         function closeTutorial() {
             P.on = false; P.keys = {}; P.welcome = false; clearTimeout(P.wt); cancelAnimationFrame(P.raf); pById("practice").classList.add("hidden"); pById("practice").classList.remove("welcome"); pById("pWelcome").classList.add("hidden");
-            if (!tutDone) { tutDone = true; safeSetItem("neonTutDone", "1"); }
+            
             if (tutFirst) { tutFirst = false; startGame(); return; } // opened by the first Start (finished or skipped): straight into the game
             switchScreen("settings"); syncSettingsUI();
         }
