@@ -720,7 +720,7 @@
         initStars();
 
         // --- Web Audio API ---
-        let audioCtx, masterGain, musicGain, sfxGain, rainGain, noiseBuf, nextNoteTime = 0, stepIdx = 0, musicStage = 0;
+        let audioCtx, masterGain, musicGain, sfxGain, rainGain, noiseBuf, nextNoteTime = 0, stepIdx = 0, musicStage = 0, musicTimer = 0, audioMode = "";
 
         function buildAudio(ctx) {
             const comp = ctx.createDynamicsCompressor(), master = ctx.createGain();
@@ -737,14 +737,30 @@
             rs.connect(rf); rf.connect(rainGain); rainGain.connect(sfxGain); rs.start();
         }
 
+        // A phone treats a page as a music app (and pauses Spotify) for as long as it has a running audio engine, even a silent one.
+        // So the engine only exists while Music or Sound effects is above 0, it is closed completely when both are off, and only the game's own music asks the phone to take over the audio.
+        const musicWanted = () => settings.music && settings.musV > 0, sfxWanted = () => settings.sfx && settings.sfxV > 0;
+        function setAudioSession() { // iPhone / iPad: "playback" takes over the phone's audio (stops Spotify), "ambient" mixes with whatever else is playing
+            if (!navigator.audioSession) return;
+            try { navigator.audioSession.type = musicWanted() ? "playback" : "ambient"; } catch (e) {}
+        }
+        function stopAudio() { // closes the engine completely, so the phone no longer sees this page as playing audio
+            const c = audioCtx; audioMode = "";
+            if (!c) return;
+            audioCtx = masterGain = musicGain = sfxGain = rainGain = noiseBuf = null; nextNoteTime = 0;
+            try { const r = c.close(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+        }
         function initAudio() {
-            if (navigator.audioSession) { try { navigator.audioSession.type = "playback"; } catch (e) {} } // iPhone: play even with the silent switch on
+            if (!musicWanted() && !sfxWanted()) { stopAudio(); setAudioSession(); return; } // everything is off: no audio engine at all
+            const mode = musicWanted() ? "music" : "sfx";
+            if (audioCtx && audioMode !== mode) stopAudio(); // music was switched on or off: start a fresh engine so the phone applies the matching audio session
+            setAudioSession();
             if (!audioCtx) {
                 const AC = window.AudioContext || window.webkitAudioContext;
                 if (!AC) return;
-                audioCtx = new AC();
+                audioCtx = new AC(); audioMode = mode;
                 buildAudio(audioCtx);
-                setInterval(musicTick, 40);
+                if (!musicTimer) musicTimer = setInterval(musicTick, 40);
             }
             if (audioCtx.state !== "running") { const r = audioCtx.resume(); if (r && r.catch) r.catch(() => {}); }
         }
@@ -974,13 +990,29 @@
         }
 
         function handleVisibilityChange() {
-            if ((document.hidden || document.visibilityState === "hidden") && gameState === "PLAYING") pauseGame();
+            const hidden = document.hidden || document.visibilityState === "hidden";
+            if (hidden && gameState === "PLAYING") pauseGame();
+            if (hidden && audioCtx && audioCtx.state === "running") { try { const r = audioCtx.suspend(); if (r && r.catch) r.catch(() => {}); } catch (e) {} } // leaving the game (for Spotify, say): let go of the phone's audio. The next tap wakes it up again
+            if (!hidden) restoreBackground();
         }
         document.addEventListener("visibilitychange", handleVisibilityChange);
         window.addEventListener("blur", () => { if(gameState === "PLAYING") pauseGame(); });
 
-        function pauseGame() { if (gameState !== "PLAYING") return; gameState = "PAUSED"; switchScreen("pauseScreen"); screens.hud.classList.remove("hidden"); }
-        function resumeGame() { if (gameState !== "PAUSED") return; gameState = "PLAYING"; switchScreen(null); screens.hud.classList.remove("hidden"); lastTs = performance.now(); cancelAnimationFrame(animationId); animate(); }
+        // While paused nothing animates, so a wiped canvas would stay empty. The scene is redrawn from the game state; the rest comes from a snapshot taken at the moment of pausing.
+        let pauseSnap = null, bgForce = 0;
+        function snapMain() { try { if (!pauseSnap) pauseSnap = document.createElement("canvas"); pauseSnap.width = canvas.width; pauseSnap.height = canvas.height; pauseSnap.getContext("2d").drawImage(canvas, 0, 0); } catch (e) { pauseSnap = null; } }
+        function repaintPaused() {
+            try {
+                drawLandscape();
+                if (pauseSnap && gameState === "PAUSED") { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.drawImage(pauseSnap, 0, 0, canvas.width, canvas.height); ctx.restore(); }
+            } catch (e) {}
+        }
+        function restoreBackground() { // after coming back to the page (phones clear canvases while the app is away) or after a resize
+            if (gameState === "PAUSED") repaintPaused(); else { try { drawLandscape(); } catch (e) {} }
+        }
+        window.addEventListener("pageshow", restoreBackground);
+        function pauseGame() { if (gameState !== "PLAYING") return; gameState = "PAUSED"; snapMain(); switchScreen("pauseScreen"); screens.hud.classList.remove("hidden"); }
+        function resumeGame() { if (gameState !== "PAUSED") return; gameState = "PLAYING"; pauseSnap = null; switchScreen(null); screens.hud.classList.remove("hidden"); updateBackgroundStyle(); drawLandscape(); bgForce = 12; lastTs = performance.now(); cancelAnimationFrame(animationId); animate(); }
 
         const screens = { start: document.getElementById("startScreen"), revive: document.getElementById("reviveScreen"), gameOver: document.getElementById("gameOverScreen"), shop: document.getElementById("shopScreen"), missions: document.getElementById("missionsScreen"), pauseScreen: document.getElementById("pauseScreen"), chestOpenScreen: document.getElementById("chestOpenScreen"), settings: document.getElementById("settingsScreen"), privacy: document.getElementById("privacyScreen"), terms: document.getElementById("termsScreen"), hud: document.getElementById("hud") };
         const displays = { score: document.getElementById("scoreDisplay"), highScore: document.getElementById("highScoreDisplay"), coin: document.getElementById("coinDisplay"), gem: document.getElementById("gemDisplay"), shopCoins: document.getElementById("shopCoins"), shopGems: document.getElementById("shopGems"), finalScore: document.getElementById("finalScore"), finalHighScore: document.getElementById("finalHighScore"), finalCoins: document.getElementById("finalCoins") };
@@ -997,7 +1029,12 @@
             }
         }
 
-        function resize() { width = window.innerWidth; height = window.innerHeight; const dpr = Math.min(window.devicePixelRatio || 1, 2); canvas.width = width * dpr; canvas.height = height * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); if (player) player.y = height - 138; updateBackgroundStyle(); resizeScene(); }
+        function resize() {
+            width = window.innerWidth; height = window.innerHeight; const dpr = Math.min(window.devicePixelRatio || 1, 2), W = Math.round(width * dpr), H = Math.round(height * dpr);
+            if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } // setting a canvas size wipes it, so only when the size really changed (phones fire resize events all the time)
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0); if (player) player.y = height - 138; updateBackgroundStyle(); resizeScene();
+            if (gameState === "PAUSED") repaintPaused();
+        }
         window.addEventListener("resize", resize);
 
         const BGS = {
@@ -1929,7 +1966,7 @@
         const scene = document.getElementById("sceneCanvas"), sctx = scene.getContext("2d");
 
         // The landscape is drawn at half resolution (capped at ~1000px wide): sharp enough to read clearly, still cheap.
-        function resizeScene() { const d = Math.max(2, Math.ceil(window.innerWidth / 1000)); scene.width = Math.ceil(window.innerWidth / d); scene.height = Math.ceil(window.innerHeight / d); drawLandscape(); }
+        function resizeScene() { const d = Math.max(2, Math.ceil(window.innerWidth / 1000)), W = Math.ceil(window.innerWidth / d), H = Math.ceil(window.innerHeight / d); if (scene.width !== W || scene.height !== H) { scene.width = W; scene.height = H; } drawLandscape(); }
 
         // Sun and moon travel along an arc all the time (c = position in the 5-stage cycle: 0 sunrise, 1 day, 2 sunset, 3 night, 4 aurora)
         const arc = (th, lift) => [0.5 - 0.4 * Math.cos(th), 0.7 - lift * Math.sin(th)];
@@ -2231,7 +2268,7 @@
             acc = Math.min(acc - 16.67, 16.67);
             ctx.clearRect(0, 0, width, height);
             drawScenery();
-            if (isLand() && frameCount % fxRate() === 0) drawLandscape();
+            if (isLand() && (bgForce > 0 || frameCount % fxRate() === 0)) { drawLandscape(); if (bgForce > 0) bgForce--; } // bgForce: redraw every frame for a moment after resuming
             drawWorld(); drawWeather();
             let isDying = (gameState === "DYING");
 
@@ -2821,6 +2858,7 @@
         function setBar(r) {
             const k = r.dataset.b; settings[k] = Math.round(+r.value); if (BAR_ON[k]) settings[BAR_ON[k]] = settings[k] > 0;
             safeSetItem("neonSettings", JSON.stringify(settings)); syncBars();
+            if (k === "musV" || k === "sfxV") initAudio(); // starts, restarts or fully stops the audio engine to match (both at 0 = silent and invisible to the phone)
             if (!audioCtx) return; const t = audioCtx.currentTime;
             if (k === "sfxV" && sfxGain) sfxGain.gain.setTargetAtTime(sfxLevel(), t, 0.02);
         }
@@ -2837,7 +2875,7 @@
 
         let phVisitSent = false; // website_visit is sent once per page load, and only after the visitor accepts analytics
 
-        // ---- Local profile: one random ID (UUID v4) per device. Created once and kept in local storage as "neonProfile" (no "ph_" prefix, so turning analytics off never erases it). It reaches PostHog only after the visitor accepts analytics. ----
+        // ---- Local profile: one random ID (UUID v4) per device. Created once and kept in local storage as "neonProfile" (no "ph_" prefix, so turning analytics off never erases it; a copy in session storage covers browsers that block local storage). It reaches PostHog only after the visitor accepts analytics. ----
         const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
         function newUuid() {
             if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
@@ -2845,18 +2883,26 @@
             const h = Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
             return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
         }
-        function readProfile() { try { const p = JSON.parse(safeGetItem("neonProfile")); return p && UUID_RE.test(p.id) ? p : null; } catch (e) { return null; } }
+        const sessGet = k => { try { return sessionStorage.getItem(k); } catch (e) { return null; } }, sessSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (e) {} };
+        function readProfile() { for (const raw of [safeGetItem("neonProfile"), sessGet("neonProfile")]) { try { const p = JSON.parse(raw); if (p && UUID_RE.test(p.id)) return p; } catch (e) {} } return null; }
         function ensureProfile() {
             if (userId) return userId;
             let p = readProfile();
-            if (!p) { const fresh = { id: newUuid(), created: new Date().toISOString() }; safeSetItem("neonProfile", JSON.stringify(fresh)); p = readProfile() || fresh; } // read back, so two tabs opened at once settle on one ID
+            if (!p) { const fresh = { id: newUuid(), created: new Date().toISOString() }, txt = JSON.stringify(fresh); safeSetItem("neonProfile", txt); sessSet("neonProfile", txt); p = readProfile() || fresh; } // read back, so two tabs opened at once settle on one ID
             userId = p.id; userCreated = p.created;
             return userId;
         }
         function syncUserId() { try { const e = document.getElementById("userIdVal"); if (e) e.textContent = ensureProfile(); } catch (e) {} }
+
+        // What PostHog gets for each person. The unique ID (distinct_id) is the full random profile ID; "name" is a short readable tag taken from it, which is what PostHog's People list shows.
+        const playerCode = id => String(id).replace(/-/g, "").slice(0, 6).toUpperCase(); // e.g. "3D4EEC"
         function profileProps() { // The game has no player level or username, so progress = XP, best score and the best world that score reached.
             let n = -1; while (worldAt(n + 1) <= highScore) n++;
             return { user_id: ensureProfile(), xp: totalXP, high_score: highScore, best_world: n + 2 };
+        }
+        function profileOnce() { // set one time per person (never overwrites)
+            const id = ensureProfile();
+            return { profile_created_at: userCreated, name: "Player " + playerCode(id), player_code: playerCode(id) };
         }
         function syncProfile(force) { // keeps the person's XP, best score and best world in PostHog current
             clearTimeout(phSyncT);
@@ -2866,46 +2912,49 @@
                 if (!force && s === phSnap) return;
                 phSnap = s;
                 posthog.register({ xp: p.xp, high_score: p.high_score, best_world: p.best_world }); // also stamped on every later event
-                posthog.setPersonProperties(p, { profile_created_at: userCreated });
+                posthog.setPersonProperties(p, profileOnce());
             } catch (e) {}
         }
         function queueProfileSync() { if (phStarted) { clearTimeout(phSyncT); phSyncT = setTimeout(syncProfile, 2000); } }
         document.addEventListener("visibilitychange", () => { if (document.hidden) syncProfile(); });
-        function identifyUser(ph) { // the PostHog person ID becomes the local profile ID
-            const id = ensureProfile();
-            if (ph.get_distinct_id() === id) return;
-            if (ph.get_property("$user_state") === "identified") ph.reset(); // this browser was identified as someone else: start clean instead of merging two people
-            ph.identify(id);
+        // The PostHog person ID becomes the local profile ID. identify() sends the one "$identify" event that makes PostHog treat the person as identified (a person that only ever received properties stays "anonymous" there).
+        // "ph_identified" remembers, per browser, that this was done. It starts with "ph_", so turning analytics off clears it together with the other PostHog data and the next Accept identifies again.
+        function identifyUser(ph) {
+            const id = ensureProfile(), p = profileProps(), once = profileOnce(), current = ph.get_distinct_id();
+            if (current === id && safeGetItem("ph_identified") === id) return; // already identified on this browser
+            if (current === id || ph.get_property("$user_state") === "identified") ph.reset(); // identified as someone else, or set up by an older version of the game without a real $identify: start from a clean anonymous ID, which identify() then merges into the person
+            ph.identify(id, p, once);
+            safeSetItem("ph_identified", id);
         }
 
         function sendVisit(ph) {
             if (phVisitSent || !phStarted) return;
             phVisitSent = true;
-            const p = profileProps(); let returning = false;
-            // "ph_seen" holds the profile ID of the last visit PostHog counted. The ph_ prefix means Settings > Analytics off clears it with the other PostHog IDs.
-            try { returning = safeGetItem("ph_seen") === p.user_id; safeSetItem("ph_seen", p.user_id); } catch (e) {}
-            phSnap = JSON.stringify(p);
             try {
+                const p = profileProps(); let returning = false;
+                // "ph_seen" holds the profile ID of the last visit PostHog counted. The ph_ prefix means Settings > Analytics off clears it with the other PostHog IDs.
+                try { returning = safeGetItem("ph_seen") === p.user_id; safeSetItem("ph_seen", p.user_id); } catch (e) {}
+                phSnap = JSON.stringify(p);
                 const visitor_type = returning ? "returning" : "new";
                 ph.register({ xp: p.xp, high_score: p.high_score, best_world: p.best_world });
                 // $pageview is the event PostHog's Web analytics (visitors, views, sessions) is built on, so it carries the person's properties. website_visit is our own marker.
-                ph.capture("$pageview", { visitor_type, $set: p, $set_once: { profile_created_at: userCreated } });
+                ph.capture("$pageview", { visitor_type, $set: p, $set_once: profileOnce() });
                 ph.capture("website_visit", { visitor_type });
             } catch (e) {}
         }
         function startAnalytics() {
             if (!window.posthog) return;
             phStarted = true;
-            if (phInited) { try { posthog.opt_in_capturing({ captureEventName: false }); } catch (e) {} syncProfile(true); return; }
+            if (phInited) { try { posthog.opt_in_capturing({ captureEventName: false }); } catch (e) {} try { identifyUser(posthog); } catch (e) {} syncProfile(true); return; }
             phInited = true;
             try {
                 posthog.init(PH_TOKEN, {
-                    api_host: PH_HOST, defaults: "2026-08-30", person_profiles: "always",
-                    bootstrap: { distinctID: ensureProfile(), isIdentifiedID: true }, // a new browser starts out as the profile ID, so there is no anonymous ID to merge later
+                    api_host: PH_HOST, defaults: "2026-08-30",
+                    person_profiles: "identified_only", // a person exists only once identifyUser() has run, so there are no stray anonymous profiles
                     // Only the events we send on purpose: $pageview (sent by sendVisit, so it carries the profile), $pageleave and the ad taps. No autocapture, replays, heatmaps, surveys, performance or error capture.
                     autocapture: false, capture_pageview: false, capture_pageleave: true, capture_dead_clicks: false, capture_heatmaps: false, rageclick: false,
                     capture_performance: false, capture_exceptions: false, disable_session_recording: true, disable_surveys: true,
-                    // Clears an opt-out left by an earlier "Off" (it survives a reload), makes sure the person is the profile ID, then sends the visit.
+                    // Clears an opt-out left by an earlier "Off" (it survives a reload), makes the person the profile ID, then sends the visit.
                     loaded: (ph) => { try { ph.opt_in_capturing({ captureEventName: false }); } catch (e) {} try { identifyUser(ph); } catch (e) {} sendVisit(ph); }
                 });
             } catch (e) { phInited = false; phStarted = false; }
