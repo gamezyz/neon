@@ -531,6 +531,7 @@
                 <div class="set-row"><span>Analytics cookies</span><button class="tgl" id="analyticsToggle" onclick="toggleAnalytics()" aria-label="Analytics cookies"></button></div>
                 <nav class="legal-links" aria-label="Legal"><a href="#privacy" data-legal="privacy">Privacy Policy</a><a href="#terms" data-legal="terms">Terms of Use</a></nav>
                 <p class="uid">User ID: <span id="userIdVal"></span></p>
+                <p class="uid">Version 14 Dec b</p>
             </div>
             <div class="btn-container" style="margin-top: 18px;">
                 <button class="btn-skip" onclick="closeSettings()">Back</button>
@@ -866,6 +867,9 @@
         const canvas = document.getElementById("gameCanvas");
         const ctx = canvas.getContext("2d");
         let width, height, animationId;
+        // Open save()s are counted, so an error while drawing can never leave a stack of unclosed canvas states behind
+        let ctxDepth = 0;
+        { const sv = ctx.save.bind(ctx), rs = ctx.restore.bind(ctx); ctx.save = () => { ctxDepth++; sv(); }; ctx.restore = () => { if (ctxDepth > 0) { ctxDepth--; rs(); } }; }
         let gameState = "START"; // PLAYING, DYING, PAUSED, GAMEOVER
         let currentScreen = null, legalFrom = "start", phStarted = false, phInited = false, phSnap = "", phSyncT = 0, userId = null, userCreated = null, adBusy = false, confirmOpen = false, wasLocked = false;
         let player, enemies = [], coinsArr = [], gemsArr = [], particles = [];
@@ -999,7 +1003,44 @@
         window.addEventListener("blur", () => { if(gameState === "PLAYING") pauseGame(); });
 
         // While paused nothing animates, so a wiped canvas would stay empty. The scene is redrawn from the game state; the rest comes from a snapshot taken at the moment of pausing.
-        let pauseSnap = null, bgForce = 0;
+        let pauseSnap = null, bgForce = 0, detailRef = 0, chkAt = [], repairTries = 0;
+        const BUILD = "14 Dec b";
+        function freshCanvas() { // a brand-new drawing surface for the game canvas and the scene layer: setting a canvas size throws away the old surface and every leftover drawing setting
+            if (width !== window.innerWidth || height !== window.innerHeight) { resize(); return; } // the size really changed while away: the normal resize does it
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            ctxDepth = 0; canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            scene.width = scene.width;
+        }
+        function sceneryDetail() { // how much scenery is on the game canvas: counts sharp colour changes along a few pixel rows (sky gradients change slowly, buildings, dunes and palms change sharply)
+            try {
+                let n = 0; const W = canvas.width, H = canvas.height;
+                for (const f of [.58, .66, .74, .82, .9]) {
+                    const row = ctx.getImageData(0, Math.floor(H * f), W, 1).data;
+                    for (let i = 16; i < row.length; i += 16) if (Math.abs(row[i] - row[i - 16]) + Math.abs(row[i + 1] - row[i - 15]) + Math.abs(row[i + 2] - row[i - 14]) > 36) n++;
+                }
+                return n;
+            } catch (e) { return -1; }
+        }
+        function showDiag(lines) { // an on-screen note (tap to close) for the rare case the scenery will not come back
+            let b = document.getElementById("diagBox");
+            if (!b) {
+                b = document.createElement("pre"); b.id = "diagBox";
+                b.style.cssText = "position:fixed;left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom,0px));z-index:99999;margin:0;padding:10px 12px;border-radius:12px;background:rgba(0,0,0,.84);color:#9fffd0;font:11px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all";
+                b.addEventListener("pointerdown", e => { e.stopPropagation(); b.remove(); }); document.body.appendChild(b);
+            }
+            b.textContent = lines.join("\n"); clearTimeout(b._t); b._t = setTimeout(() => b.remove(), 25000);
+        }
+        function verifyScenery() { // a few moments after a resume: is the world's scenery really on screen? If not, rebuild the drawing surface. If that does not help either, show what the game sees.
+            if (gameState !== "PLAYING" || detailRef < 25 || !settings.fx || wN < 0 || wProg() < .98) return;
+            const now = sceneryDetail(); if (now < 0) return;
+            if (now >= Math.max(8, detailRef * .3)) { repairTries = 0; return; }
+            repairTries++; freshCanvas(); drawLandscape(); bgForce = 12;
+            if (repairTries >= 2) {
+                let tf = ""; try { const m = ctx.getTransform(); tf = [m.a, m.d, m.e, m.f].map(v => +v.toFixed(2)).join(","); } catch (e) {}
+                showDiag(["Background check (version " + BUILD + ")", "scenery before/now: " + detailRef + " / " + now + "   repairs: " + repairTries, "world " + wN + " (p " + wProg().toFixed(2) + ")  animated bg " + settings.fxV + "  season " + equipped.background, "canvas " + canvas.width + "x" + canvas.height + "  css " + width + "x" + height + "  dpr " + window.devicePixelRatio,
+                    "alpha " + ctx.globalAlpha + "  op " + ctx.globalCompositeOperation + "  open saves " + ctxDepth + "  tf " + tf, "last error: " + (sceneryErr ? sceneryErr.what + ": " + sceneryErr.msg + " (x" + sceneryErr.n + ", frame " + sceneryErr.f + ")" : "none"), navigator.userAgent.slice(0, 90)]);
+            }
+        }
         function snapMain() { try { if (!pauseSnap) pauseSnap = document.createElement("canvas"); pauseSnap.width = canvas.width; pauseSnap.height = canvas.height; pauseSnap.getContext("2d").drawImage(canvas, 0, 0); } catch (e) { pauseSnap = null; } }
         function repaintPaused() {
             try {
@@ -1011,8 +1052,14 @@
             if (gameState === "PAUSED") repaintPaused(); else { try { drawLandscape(); } catch (e) {} }
         }
         window.addEventListener("pageshow", restoreBackground);
-        function pauseGame() { if (gameState !== "PLAYING") return; gameState = "PAUSED"; snapMain(); switchScreen("pauseScreen"); screens.hud.classList.remove("hidden"); }
-        function resumeGame() { if (gameState !== "PAUSED") return; gameState = "PLAYING"; pauseSnap = null; switchScreen(null); screens.hud.classList.remove("hidden"); updateBackgroundStyle(); drawLandscape(); bgForce = 12; lastTs = performance.now(); cancelAnimationFrame(animationId); animate(); }
+        function pauseGame() { if (gameState !== "PLAYING") return; gameState = "PAUSED"; detailRef = (wN >= 0 && settings.fx && wProg() > .98) ? sceneryDetail() : 0; snapMain(); switchScreen("pauseScreen"); screens.hud.classList.remove("hidden"); }
+        function resumeGame() {
+            if (gameState !== "PAUSED") return; gameState = "PLAYING"; switchScreen(null); screens.hud.classList.remove("hidden");
+            freshCanvas(); // every resume starts on a new drawing surface, with the paused picture on it until the first new frame is drawn
+            if (pauseSnap) { try { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(pauseSnap, 0, 0, canvas.width, canvas.height); ctx.restore(); } catch (e) {} }
+            pauseSnap = null; updateBackgroundStyle(); drawLandscape(); bgForce = 12; chkAt = [frameCount + 25, frameCount + 100, frameCount + 260]; repairTries = 0;
+            lastTs = performance.now(); cancelAnimationFrame(animationId); animate();
+        }
 
         const screens = { start: document.getElementById("startScreen"), revive: document.getElementById("reviveScreen"), gameOver: document.getElementById("gameOverScreen"), shop: document.getElementById("shopScreen"), missions: document.getElementById("missionsScreen"), pauseScreen: document.getElementById("pauseScreen"), chestOpenScreen: document.getElementById("chestOpenScreen"), settings: document.getElementById("settingsScreen"), privacy: document.getElementById("privacyScreen"), terms: document.getElementById("termsScreen"), hud: document.getElementById("hud") };
         const displays = { score: document.getElementById("scoreDisplay"), highScore: document.getElementById("highScoreDisplay"), coin: document.getElementById("coinDisplay"), gem: document.getElementById("gemDisplay"), shopCoins: document.getElementById("shopCoins"), shopGems: document.getElementById("shopGems"), finalScore: document.getElementById("finalScore"), finalHighScore: document.getElementById("finalHighScore"), finalCoins: document.getElementById("finalCoins") };
@@ -1471,21 +1518,25 @@
         function paintWorld(i, a, F, r = 1) {
             const c = ctx, sk = skyNow(i); c.save(); c.globalAlpha = a; const g = c.createLinearGradient(0, 0, 0, height); g.addColorStop(0, rgbS(sk[0])); g.addColorStop(.6, rgbS(sk[1])); g.addColorStop(1, rgbS(sk[2])); c.fillStyle = g; c.fillRect(0, 0, width, height);
             if (settings.fx) {
-                c.save(); try { const q = Math.min(1, r * 3); c.globalAlpha = a * q; c.translate(0, (1 - q) * height * .16); deco(c, i, F); } catch (e) { } c.restore();
-                c.save(); try { vDet(c, i, F, r); } catch (e) { } c.restore();
+                const d = ctxDepth; // after each part: close its save() and any an error left open
+                c.save(); try { const q = Math.min(1, r * 3); c.globalAlpha = a * q; c.translate(0, (1 - q) * height * .16); deco(c, i, F); } catch (e) { sceneryFail("deco", e); } while (ctxDepth > d) c.restore();
+                c.save(); try { vDet(c, i, F, r); } catch (e) { sceneryFail("vDet", e); } while (ctxDepth > d) c.restore();
             }
             c.restore();
         }
+        let sceneryErr = null; // the last error the scenery drawing hit (it is caught so one bad shape cannot stop the game)
+        const sceneryFail = (what, e) => { sceneryErr = { what, msg: String(e && e.message || e).slice(0, 110), n: (sceneryErr ? sceneryErr.n : 0) + 1, f: frameCount }; };
         function drawWorld() { // travelling: the old world's layers sink away while the next world's rise from the horizon, one layer after another
             todUpdate(); worldCalc();
-            const F = frameCount; let landA = 1;
+            const F = frameCount, d0 = ctxDepth; let landA = 1;
             if (wN >= 0) {
                 const p = wProg(); landA = wN === 0 ? 1 - p : 0;
                 if (wN > 0 && p < 1) paintWorld(wI(wN - 1), 1, F, 1 - p);
                 paintWorld(wI(wN), p, F, p);
-                if (settings.fx && p < 1) try { vTravel(ctx, wI(wN), p, F); } catch (e) { }
+                if (settings.fx && p < 1) try { vTravel(ctx, wI(wN), p, F); } catch (e) { sceneryFail("vTravel", e); }
             }
-            try { vSeason(ctx, settings.fx ? F : 0, wiNow(), landA); } catch (e) { } // the season shows from the very first metre, in every world
+            try { vSeason(ctx, settings.fx ? F : 0, wiNow(), landA); } catch (e) { sceneryFail("vSeason", e); } // the season shows from the very first metre, in every world
+            while (ctxDepth > d0) ctx.restore();
         }
         function drawWStorm(a, F) {
             const i = wI(wN), s = ST[i], c = ctx, sp = i === 1 || i === 4 ? 26 : i === 6 ? 22 : i === 7 ? 3 : 17;
@@ -1687,7 +1738,7 @@
         function init() {
             score = 0; difficulty = 1; frameCount = 0; lastLevel = 0; if (!startPicked) pickStart(); startPicked = false; resize(); player = new Player(); enemies = []; coinsArr = []; gemsArr = []; particles = [];
             for (let i = 0; i < 10; i++) particles.push(new Particle(null, Math.random() * height));
-            score = 0; sessionCoins = 0; sessionGems = 0; frameCount = 0; difficulty = 1; hasRevived = false; adBusy = false; shieldActive = false; shieldT = 0; wx.type = null; wx.on = false; wx.a = 0; wx.t = 60 * (12 + Math.random() * 28); wx.flash = 0; wx.last = null;
+            score = 0; sessionCoins = 0; sessionGems = 0; frameCount = 0; chkAt = []; detailRef = 0; difficulty = 1; hasRevived = false; adBusy = false; shieldActive = false; shieldT = 0; wx.type = null; wx.on = false; wx.a = 0; wx.t = 60 * (12 + Math.random() * 28); wx.flash = 0; wx.last = null;
             player.dir = 1; orbs = []; pops = []; phaseT = 0; bonusT = 0; portal = null; novaT = 0; combo = 0; comboT = 0; nearMisses = 0; for (const k in missionCredit) missionCredit[k] = 0; player.invincible = true; player.invincibleTimer = 240; rush = 0; rushT = 0; lives = MAX_LIVES; if (streakLoss > 0) { shieldActive = true; shieldT = SHIELD_FRAMES; } spawnCd = 40; lastCoinSnd = 0; nextMile = 250; bestFlag = 0; ddaReset();
             pw = { magnet: 0, slow: 0 }; lastTs = performance.now(); acc = 0; cancelAnimationFrame(animationId);
             updateBackgroundStyle(); updateHUD(); { const bl = document.getElementById('bgLayer'); bl.style.transition = "none"; bl.style.filter = "none"; void bl.offsetWidth; bl.style.transition = ""; drawLandscape(); }
@@ -2266,6 +2317,7 @@
             acc += Math.min(ts - lastTs, 50); lastTs = ts;
             if (acc < 15.5) { animationId = requestAnimationFrame(animate); return; }
             acc = Math.min(acc - 16.67, 16.67);
+            while (ctxDepth > 0) ctx.restore();
             ctx.clearRect(0, 0, width, height);
             drawScenery();
             if (isLand() && (bgForce > 0 || frameCount % fxRate() === 0)) { drawLandscape(); if (bgForce > 0) bgForce--; } // bgForce: redraw every frame for a moment after resuming
@@ -2346,6 +2398,7 @@
             }
 
             if (!isDying) frameCount++;
+            if (chkAt.length && frameCount >= chkAt[0]) { chkAt.shift(); verifyScenery(); }
             animationId = requestAnimationFrame(animate);
         }
 
